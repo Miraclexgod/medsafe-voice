@@ -125,15 +125,31 @@ module.exports = async (req, res) => {
   // Если модель перегружена — повторяем и переходим на запасные модели
   const models = [...new Set([model, ...FALLBACK_MODELS])];
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const started = Date.now();
+  const BUDGET = 45000; // общий лимит, чтобы Vercel не оборвал запрос
   let lastError = 'Ошибка Gemini';
   try {
+    outer:
     for (const m of models) {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          body: reqBody
-        });
+        const left = BUDGET - (Date.now() - started);
+        if (left < 4000) break outer;
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), Math.min(20000, left));
+        let r;
+        try {
+          r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+            body: reqBody,
+            signal: ctrl.signal
+          });
+        } catch (e) {
+          clearTimeout(timer);
+          lastError = e.name === 'AbortError' ? `модель ${m} отвечала слишком долго` : String(e.message || e);
+          break; // следующая модель
+        }
+        clearTimeout(timer);
         const data = await r.json().catch(() => ({}));
         if (r.ok) {
           const raw = (data.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');
